@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -u
 
-HOST_NAME="$(hostname -s)"
-LOG_DIR="${SYNCLAN_LOG_DIR:-$HOME/.local/share/synclan_logs}"
-LOG_FILE="${LOG_DIR}/${HOST_NAME}_health.log"
+HOST_NAME="${SYNCLAN_HOST_NAME:-$(hostname -s)}"
+LOCAL_IP="${SYNCLAN_LOCAL_IP:-127.0.0.1}"
+LOG_DIR="${SYNCLAN_LOG_DIR:-$HOME/Desktop/Synclan/synclan_logs}"
+LOG_FILE="${LOG_DIR}/synclan_health.log"
+PROC_PUSH_PATH="${SYNCLAN_PROC_PUSH:-/proc/synclan_push}"
 RETENTION_HOURS="${SYNCLAN_RETENTION_HOURS:-36}"   # >= 24h guaranteed
 INTERVAL="${SYNCLAN_INTERVAL:-10}"
-APP_ENDPOINT="${SYNCLAN_APP_URL:-}"               # e.g., http://127.0.0.1:9000/ingest
+APP_ENDPOINT="${SYNCLAN_APP_URL:-}"               # e.g., http://192.168.1.10:9000/ingest
 UDP_HOST="${SYNCLAN_UDP_HOST:-127.0.0.1}"
 UDP_PORT="${SYNCLAN_UDP_PORT:-8889}"
 
@@ -103,6 +105,20 @@ prune_old_entries() {
   awk -F'|' -v cut="$cutoff" '$1 >= cut { print $0 }' "$LOG_FILE" > "$tmp_file" && mv "$tmp_file" "$LOG_FILE"
 }
 
+send_via_kernel_or_udp() {
+  local payload="$1"
+
+  # Primary path: kernel module send_sock via /proc/synclan_push
+  if [ -w "$PROC_PUSH_PATH" ]; then
+    printf '%s\n' "$payload" > "$PROC_PUSH_PATH" 2>/dev/null && return 0
+  elif command -v sudo >/dev/null 2>&1 && sudo -n test -w "$PROC_PUSH_PATH" 2>/dev/null; then
+    printf '%s\n' "$payload" | sudo -n tee "$PROC_PUSH_PATH" >/dev/null 2>&1 && return 0
+  fi
+
+  # Fallback path: direct userspace UDP if /proc entry is absent or locked
+  printf '%s\n' "$payload" | nc -u -w1 "$UDP_HOST" "$UDP_PORT" >/dev/null 2>&1 || true
+}
+
 while true; do
   ts_epoch=$(date +%s)
   ts_iso=$(date -Iseconds)
@@ -113,7 +129,7 @@ while true; do
   mem_avail=$(awk '/MemAvailable:/ {printf "%dMB", $2/1024}' /proc/meminfo)
 
   # Pipe-delimited append-only record (field 1 = epoch for exact 24h+ retention)
-  line="${ts_epoch}|${ts_iso}|host=${HOST_NAME}|cpu_usage=${cpu_u}|cpu_temp=${cpu_t}|gpu(${gpu_s})|${hid_s}|mem_avail=${mem_avail}"
+  line="${ts_epoch}|${ts_iso}|host=${HOST_NAME}|ip=${LOCAL_IP}|cpu_usage=${cpu_u}|cpu_temp=${cpu_t}|gpu(${gpu_s})|${hid_s}|mem_avail=${mem_avail}"
 
   # Append only — never overwrite
   printf '%s\n' "$line" >> "$LOG_FILE"
@@ -121,14 +137,13 @@ while true; do
   # Keep at least 24 hours of history (36h window)
   prune_old_entries
 
-  # Send to your tracking application:
-  # Option A: HTTP POST (JSON or raw log file) if SYNCLAN_APP_URL is set
+  # Optional HTTP POST to backend/frontend ingestion endpoint
   if [ -n "$APP_ENDPOINT" ] && command -v curl >/dev/null 2>&1; then
     curl -sS -X POST -H "X-Node-Host: ${HOST_NAME}" --data-binary @"$LOG_FILE" "$APP_ENDPOINT" >/dev/null 2>&1 || true
   fi
 
-  # Option B: Send latest line over UDP to your collector/admin
-  printf '%s\n' "$line" | nc -u -w1 "$UDP_HOST" "$UDP_PORT" >/dev/null 2>&1 || true
+  # Push latest line through kernel UDP socket (with nc -u fallback)
+  send_via_kernel_or_udp "$line"
 
   sleep "$INTERVAL"
 done

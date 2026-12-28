@@ -1,6 +1,7 @@
 /* SyncLAN Kernel Module:
  * - Tracks local and peer LAN nodes, populates live free RAM (MB) via si_meminfo(),
- *   exposes /proc/synclan_log, and ships periodic logs to the Admin Node.
+ *   exposes /proc/synclan_log, ships periodic logs to the Admin Node, and
+ *   accepts client-side log pushes via /proc/synclan_push.
  */
 
 #include <linux/module.h>
@@ -19,6 +20,7 @@
 #include <linux/in.h>
 #include <linux/inet.h>
 #include <net/sock.h>
+#include <linux/uaccess.h>
 #include <linux/timekeeping.h>
 
 MODULE_LICENSE("GPL");
@@ -33,14 +35,15 @@ MODULE_DESCRIPTION("SyncLAN KERNEL MODULE");
 #define NODE_TIMEOUT_SEC 30
 #define MAX_LOG_PAYLOAD 1024
 #define PROC_LOG_NAME "synclan_log"
+#define PROC_PUSH_NAME "synclan_push"
 
 static int role_admin = 0;
 module_param(role_admin, int, 0444);
 MODULE_PARM_DESC(role_admin, "1 for admin collector node, 0 for client node");
 
 static char local_ip[16] = "127.0.0.1";
-module_param_string(local_ip,local_ip, sizeof(local_ip), 0444);
-MODULE_PARM_DESC(local_ip,"Local host IPV4 address for local health only");
+module_param_string(local_ip, local_ip, sizeof(local_ip), 0444);
+MODULE_PARM_DESC(local_ip, "Local host IPv4 address for local health only");
 
 static int server_port = SERVER_PORT;
 module_param(server_port, int, 0444);
@@ -67,12 +70,16 @@ static struct synclan_node nodes[MAX_NODES];
 static int node_count = 0;
 static DEFINE_MUTEX(node_lock);
 
+static char pending_shell_log[MAX_LOG_PAYLOAD];
+static DEFINE_MUTEX(shell_log_lock);
+
 static struct socket *listen_sock = NULL;
 static struct socket *admin_recv_sock = NULL;
 static struct socket *send_sock = NULL;
 static struct task_struct *server_thread = NULL;
 static struct task_struct *admin_recv_thread = NULL;
 static struct proc_dir_entry *proc_entry = NULL;
+static struct proc_dir_entry *push_entry = NULL;
 
 static void synclan_work_handler(struct work_struct *work);
 static DECLARE_DELAYED_WORK(synclan_log_work, synclan_work_handler);
@@ -83,7 +90,6 @@ static unsigned long get_local_free_ram_mb(void)
 	struct sysinfo info;
 
 	si_meminfo(&info);
-	/* info.freeram is in pages; PAGE_SHIFT is log2(PAGE_SIZE), so >> 20 converts bytes to MB */
 	return ((unsigned long)info.freeram << PAGE_SHIFT) >> 20;
 }
 
@@ -105,6 +111,7 @@ static void set_status_locked(struct synclan_node *node, int status)
 static void refresh_node_states_locked(u64 now_sec)
 {
 	int i;
+
 	for (i = 0; i < node_count; i++) {
 		if (nodes[i].active && (now_sec - nodes[i].last_seen_sec) > NODE_TIMEOUT_SEC)
 			nodes[i].active = 0;
@@ -131,6 +138,7 @@ static struct synclan_node *find_or_add_locked(const char *name, const char *ip)
 		copy_safe(node->name, (name && name[0] != '\0') ? name : "unknown",
 			  sizeof(node->name));
 		copy_safe(node->ip, ip, sizeof(node->ip));
+		node->last_log[0] = '\0';
 		set_status_locked(node, 1);
 		pr_info("SyncLAN: Added node %s (%s)\n", node->name, node->ip);
 	} else {
@@ -153,6 +161,7 @@ static void update_local_health(void)
 	}
 	mutex_unlock(&node_lock);
 }
+
 /* Store incoming log payload from a client node on the admin node */
 static void record_client_log(const char *ip, const char *payload)
 {
@@ -170,18 +179,20 @@ static void record_client_log(const char *ip, const char *payload)
 /* Format client/local log snapshot */
 static ssize_t format_client_log(char *buf, size_t buf_len)
 {
-int i;
-size_t offset = 0;
-u64 now_sec = ktime_get_seconds();
-time64_t epoch_sec = ktime_get_real_seconds();
-unsigned long local_free_mb = get_local_free_ram_mb();
+	int i;
+	size_t offset = 0;
+	u64 now_sec = ktime_get_seconds();
+	time64_t epoch_sec = ktime_get_real_seconds();
+	unsigned long local_free_mb = get_local_free_ram_mb();
 
-mutex_lock(&node_lock);
-refresh_node_states_locked(now_sec);
+	mutex_lock(&node_lock);
+	refresh_node_states_locked(now_sec);
 
-offset += scnprintf(buf + offset, buf_len - offset,
-		    "=== SyncLAN Client Log (ts=%lld, uptime=%llus, free_ram=%luMB, nodes=%d/%d) ===\n",
-		    (long long)epoch_sec, now_sec, local_free_mb, node_count, MAX_NODES);	for (i = 0; i < node_count && offset < (int)buf_len - 1; i++) {
+	offset += scnprintf(buf + offset, buf_len - offset,
+			    "=== SyncLAN Client Log (ts=%lld, uptime=%llus, free_ram=%luMB, nodes=%d/%d) ===\n",
+			    (long long)epoch_sec, now_sec, local_free_mb, node_count, MAX_NODES);
+
+	for (i = 0; i < node_count && offset < buf_len - 1; i++) {
 		offset += scnprintf(buf + offset, buf_len - offset,
 				    "node=%s ip=%s status=%s age=%llus free_ram=%luMB\n",
 				    nodes[i].name,
@@ -199,19 +210,20 @@ offset += scnprintf(buf + offset, buf_len - offset,
 /* Format aggregated logs from all clients on the admin node */
 static ssize_t format_admin_log(char *buf, size_t buf_len)
 {
-int i;
-size_t offset = 0;
-u64 now_sec = ktime_get_seconds();
-time64_t epoch_sec = ktime_get_real_seconds();
-unsigned long local_free_mb = get_local_free_ram_mb();
+	int i;
+	size_t offset = 0;
+	u64 now_sec = ktime_get_seconds();
+	time64_t epoch_sec = ktime_get_real_seconds();
+	unsigned long local_free_mb = get_local_free_ram_mb();
 
-mutex_lock(&node_lock);
-refresh_node_states_locked(now_sec);
+	mutex_lock(&node_lock);
+	refresh_node_states_locked(now_sec);
 
-offset += scnprintf(buf + offset, buf_len - offset,
-		    "=== SyncLAN Client Log (ts=%lld, uptime=%llus, free_ram=%luMB, nodes=%d/%d) ===\n",
-		    (long long)epoch_sec, now_sec, local_free_mb, node_count, MAX_NODES);
-	for (i = 0; i < node_count && offset < (int)buf_len - 1; i++) {
+	offset += scnprintf(buf + offset, buf_len - offset,
+			    "=== SyncLAN Admin Log (ts=%lld, uptime=%llus, free_ram=%luMB, nodes=%d/%d) ===\n",
+			    (long long)epoch_sec, now_sec, local_free_mb, node_count, MAX_NODES);
+
+	for (i = 0; i < node_count && offset < buf_len - 1; i++) {
 		u64 age = now_sec >= nodes[i].last_seen_sec ?
 			  (now_sec - nodes[i].last_seen_sec) : 0;
 
@@ -264,6 +276,70 @@ static const struct proc_ops synclan_proc_ops = {
 	.proc_read    = seq_read,
 	.proc_lseek   = seq_lseek,
 	.proc_release = single_release,
+};
+
+/* Client mode: send raw payload from userspace script to Admin Node over UDP */
+static void send_raw_to_admin(const char *payload, size_t len)
+{
+	struct sockaddr_in dest;
+	struct msghdr msg;
+	struct kvec vec;
+	int ret;
+	__be32 target_ip;
+
+	if (role_admin || !send_sock || !payload || len == 0)
+		return;
+
+	if (!in4_pton(log_target_ip, -1, (u8 *)&target_ip, -1, NULL)) {
+		pr_err_ratelimited("SyncLAN: Invalid log_target_ip '%s'\n", log_target_ip);
+		return;
+	}
+
+	memset(&dest, 0, sizeof(dest));
+	dest.sin_family = AF_INET;
+	dest.sin_port = htons(log_send_port);
+	dest.sin_addr.s_addr = target_ip;
+
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_name = &dest;
+	msg.msg_namelen = sizeof(dest);
+
+	vec.iov_base = (void *)payload;
+	vec.iov_len = min_t(size_t, len, MAX_LOG_PAYLOAD - 1);
+
+	ret = kernel_sendmsg(send_sock, &msg, &vec, 1, vec.iov_len);
+	if (ret < 0)
+		pr_debug("SyncLAN: send_raw_to_admin to %s:%d returned %d\n",
+			 log_target_ip, log_send_port, ret);
+}
+
+static ssize_t synclan_push_write(struct file *file, const char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	char kbuf[MAX_LOG_PAYLOAD];
+	size_t copy_len = min_t(size_t, count, sizeof(kbuf) - 1);
+
+	if (role_admin)
+		return -EPERM;
+
+	if (copy_from_user(kbuf, ubuf, copy_len))
+		return -EFAULT;
+
+	kbuf[copy_len] = '\0';
+	strim(kbuf);
+	if (kbuf[0] == '\0')
+		return count;
+
+	mutex_lock(&shell_log_lock);
+	copy_safe(pending_shell_log, kbuf, sizeof(pending_shell_log));
+	mutex_unlock(&shell_log_lock);
+
+	send_raw_to_admin(kbuf, strlen(kbuf));
+	return count;
+}
+
+static const struct proc_ops synclan_push_ops = {
+	.proc_write = synclan_push_write,
 };
 
 /* Client mode: send dynamic log to Admin Node over UDP */
@@ -418,6 +494,9 @@ static int create_bound_udp_sock(int port, struct socket **out_sock)
 	if (ret < 0)
 		return ret;
 
+	sock_set_reuseaddr((*out_sock)->sk);
+	(*out_sock)->sk->sk_rcvtimeo = HZ;
+
 	memset(&saddr, 0, sizeof(saddr));
 	saddr.sin_family = AF_INET;
 	saddr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -437,7 +516,7 @@ static int __init synclan_init(void)
 {
 	int ret;
 
-mutex_lock(&node_lock);
+	mutex_lock(&node_lock);
 	find_or_add_locked(role_admin ? "admin-host" : "client-host", local_ip);
 	nodes[0].mem_info = get_local_free_ram_mb();
 	mutex_unlock(&node_lock);
@@ -470,12 +549,21 @@ mutex_lock(&node_lock);
 		goto err_sockets;
 	}
 
+	if (!role_admin) {
+		push_entry = proc_create(PROC_PUSH_NAME, 0222, NULL, &synclan_push_ops);
+		if (!push_entry) {
+			pr_err("SyncLAN: Failed to create /proc/%s\n", PROC_PUSH_NAME);
+			ret = -ENOMEM;
+			goto err_proc;
+		}
+	}
+
 	server_thread = kthread_run(synclan_listener, NULL, "synclan_listener");
 	if (IS_ERR(server_thread)) {
 		pr_err("SyncLAN: Failed to start listener thread\n");
 		ret = PTR_ERR(server_thread);
 		server_thread = NULL;
-		goto err_proc;
+		goto err_push_proc;
 	}
 
 	if (role_admin) {
@@ -498,6 +586,11 @@ mutex_lock(&node_lock);
 
 err_listener_thread:
 	kthread_stop(server_thread);
+err_push_proc:
+	if (push_entry) {
+		proc_remove(push_entry);
+		push_entry = NULL;
+	}
 err_proc:
 	proc_remove(proc_entry);
 err_sockets:
@@ -524,6 +617,11 @@ static void __exit synclan_exit(void)
 
 	if (server_thread)
 		kthread_stop(server_thread);
+
+	if (push_entry) {
+		proc_remove(push_entry);
+		push_entry = NULL;
+	}
 
 	if (proc_entry)
 		proc_remove(proc_entry);
